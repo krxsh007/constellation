@@ -1,0 +1,161 @@
+import json
+import re
+
+from langchain_core.documents import Document
+
+from constellation.core import config, vectorstore
+from constellation.core.log import log
+from constellation.core.prompts import prompt_concept_extraction, prompt_concept_verification
+from constellation.core.state import AgentState, ConceptExtractionOutput
+from constellation.core.utils import abatch_invoke_with_retry, minify_concepts, prepare_note_text
+
+
+async def concept_extractor(state: AgentState):
+    log("\n--- [Concept Extractor] ---")
+    all_extracted_concepts = []
+    raw_tags_by_note = dict(state.get("raw_tags_by_note", {}))
+
+    new_notes = state.get("new_notes", [])
+    if not new_notes:
+        log("No new notes to extract concepts from.")
+        return {"raw_concepts": [], "raw_tags_by_note": raw_tags_by_note}
+
+    log(f"Extracting raw concepts from {len(new_notes)} notes concurrently...")
+    inputs_list = [{"text": prepare_note_text(note["content"])} for note in new_notes]
+
+    results = await abatch_invoke_with_retry(
+        prompt_concept_extraction, config.LLM_EXTRACTION, ConceptExtractionOutput, inputs_list
+    )
+
+    for note, result in zip(new_notes, results):
+        if isinstance(result, Exception) or result is None:
+            log(f"Failed to extract concepts from '{note['title']}': {str(result)[:200]}")
+            continue
+
+        for concept in result.concepts:
+            concept_dict = concept.model_dump()
+            concept_dict["source_note"] = note["title"]
+            all_extracted_concepts.append(concept_dict)
+
+        if result.tags:
+            raw_tags_by_note[note["title"]] = result.tags
+
+    log(f"Total raw concepts extracted: {len(all_extracted_concepts)}")
+    return {"raw_concepts": all_extracted_concepts, "raw_tags_by_note": raw_tags_by_note}
+
+
+async def concept_verifier(state: AgentState):
+    log("\n--- [Concept Verifier] ---")
+    all_verified_concepts = []
+    tags_by_note = dict(state.get("tags_by_note", {}))
+
+    new_notes = state.get("new_notes", [])
+    if not new_notes:
+        return {"new_concepts": [], "concepts": state.get("concepts", []), "tags_by_note": tags_by_note}
+
+    notes_with_concepts = []
+    inputs_list = []
+
+    for note in new_notes:
+        note_raw_concepts = [c for c in state.get("raw_concepts", []) if c.get("source_note") == note["title"]]
+        if not note_raw_concepts:
+            continue
+
+        notes_with_concepts.append(note)
+        inputs_list.append({
+            "text": prepare_note_text(note["content"]),
+            "concepts": json.dumps(minify_concepts(note_raw_concepts)),
+            "tags": json.dumps(state.get("raw_tags_by_note", {}).get(note["title"], []))
+        })
+
+    if not inputs_list:
+        log("No raw concepts found to verify.")
+        return {"new_concepts": [], "concepts": state.get("concepts", []), "tags_by_note": tags_by_note}
+
+    log(f"Verifying concepts for {len(inputs_list)} notes concurrently...")
+    results = await abatch_invoke_with_retry(
+        prompt_concept_verification, config.LLM_VERIFICATION, ConceptExtractionOutput, inputs_list
+    )
+
+    for note, result in zip(notes_with_concepts, results):
+        if isinstance(result, Exception) or result is None:
+            log(f"Failed to verify concepts from '{note['title']}': {str(result)[:200]}")
+            continue
+
+        for concept in result.concepts:
+            concept_dict = concept.model_dump()
+            concept_dict["source_note"] = note["title"]
+            all_verified_concepts.append(concept_dict)
+
+        if result.tags:
+            tags_by_note[note["title"]] = _normalise_tags(result.tags)
+
+    _index_concepts(state, all_verified_concepts)
+
+    log(f"Total verified concepts from new notes: {len(all_verified_concepts)}")
+    return {
+        "new_concepts": all_verified_concepts,
+        "concepts": state.get("concepts", []) + all_verified_concepts,
+        "tags_by_note": tags_by_note
+    }
+
+
+def _normalise_tags(tags):
+    """Obsidian tags: '#' prefixed, no spaces, no duplicates."""
+    cleaned = []
+    for tag in tags:
+        tag = str(tag).strip().lstrip("#").strip()
+        if not tag:
+            continue
+        # Remove trailing/leading punctuation often emitted by LLMs (e.g., commas, semicolons)
+        tag = re.sub(r"^[^\w/]+|[^\w/]+$", "", tag)
+        if not tag:
+            continue
+        tag = "#" + "-".join(tag.split()).lower()
+        if tag not in cleaned:
+            cleaned.append(tag)
+    return cleaned
+
+
+def _index_concepts(state: AgentState, verified_concepts):
+    """Refreshes the vault-local FAISS index for the notes touched in this run."""
+    vault_dir = state.get("dir", "")
+    if not vault_dir:
+        return
+
+    store = vectorstore.load_index(vault_dir, config.embeddings)
+
+    # Drop vectors for notes we just re-processed, plus any note that has since
+    # been deleted or renamed in the vault -- otherwise the index keeps
+    # proposing links to files that no longer exist.
+    current_titles = {n["title"] for n in state.get("notes", [])}
+    stale_titles = {n["title"] for n in state.get("new_notes", [])}
+    stale_titles |= {t for t in vectorstore.indexed_notes(store) if t and t not in current_titles}
+
+    removed = vectorstore.drop_notes(store, stale_titles)
+    if removed:
+        log(f"Removed {removed} stale vectors from the local index.")
+
+    if not verified_concepts:
+        if removed:
+            try:
+                vectorstore.save_index(store, vault_dir)
+            except Exception as e:
+                log(f"Failed to save FAISS index: {e}")
+        return
+
+    docs = [
+        Document(
+            page_content=f"{c['concept_name']}: {c['explanation']}",
+            metadata={"name": c["concept_name"], "note": c["source_note"]}
+        )
+        for c in verified_concepts
+    ]
+
+    log(f"Embedding and indexing {len(docs)} concepts into the local FAISS index...")
+    try:
+        store = vectorstore.add_documents(store, docs, config.embeddings)
+        vectorstore.save_index(store, vault_dir)
+        log(f"Index now holds {vectorstore.count(store)} concept vectors.")
+    except Exception as e:
+        log(f"Failed to index concepts into FAISS: {e}")
