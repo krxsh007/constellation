@@ -33,6 +33,16 @@ Thumbs.db
 # Local vector index (rebuilt from the vault)
 .linker_faiss_index/
 
+# Packaging
+*.egg-info/
+build/
+dist/
+
 # Internal planning and AI config
 .planning/
 .claude/
+
+# Constellation run artifacts (when a vault lives inside the repo)
+.linker_report.json
+.linker.lock
+.constellation_backups/
