@@ -73,6 +73,38 @@ BACKLINKS = _env_bool("BACKLINKS")
 # pane and Dataview look) instead of a `## Tags` section at the bottom.
 TAGS_IN_FRONTMATTER = _env_bool("TAGS_IN_FRONTMATTER")
 
+# --- Ablation hooks (used by eval/run_eval.py; defaults keep normal behaviour) ---
+# Nearest concepts fetched per concept, and kept per note, when looking for
+# related notes before the relationship LLM call.
+RETRIEVAL_K = int(os.getenv("RETRIEVAL_K", "10"))
+# Use the extractor's concepts/tags as-is instead of a second LLM pass.
+SKIP_CONCEPT_VERIFICATION = _env_bool("SKIP_CONCEPT_VERIFICATION")
+# Keep the relationship extractor's links without the verification LLM pass.
+SKIP_RELATIONSHIP_VERIFICATION = _env_bool("SKIP_RELATIONSHIP_VERIFICATION")
+# "llm" (default) asks the LLM which retrieved notes are related; "retrieval"
+# links notes by embedding similarity alone (a no-LLM baseline).
+_RELATIONSHIP_MODES = ("llm", "retrieval")
+RELATIONSHIP_MODE = os.getenv("RELATIONSHIP_MODE", "llm").strip().lower() or "llm"
+if RELATIONSHIP_MODE not in _RELATIONSHIP_MODES:
+    raise ValueError(f"Unknown RELATIONSHIP_MODE '{RELATIONSHIP_MODE}'. Choose one of: llm, retrieval.")
+
+
+def set_ablation(retrieval_k: int = None, skip_concept_verification: bool = None,
+                 skip_relationship_verification: bool = None, relationship_mode: str = None) -> None:
+    """Sets the ablation hooks. None leaves a setting as is."""
+    global RETRIEVAL_K, SKIP_CONCEPT_VERIFICATION, SKIP_RELATIONSHIP_VERIFICATION, RELATIONSHIP_MODE
+    if retrieval_k is not None:
+        RETRIEVAL_K = max(int(retrieval_k), 1)
+    if skip_concept_verification is not None:
+        SKIP_CONCEPT_VERIFICATION = bool(skip_concept_verification)
+    if skip_relationship_verification is not None:
+        SKIP_RELATIONSHIP_VERIFICATION = bool(skip_relationship_verification)
+    if relationship_mode is not None:
+        if relationship_mode not in _RELATIONSHIP_MODES:
+            raise ValueError(f"Unknown relationship mode '{relationship_mode}'.")
+        RELATIONSHIP_MODE = relationship_mode
+
+
 # --- Providers ---
 # "groq" (hosted) or "ollama" (local) for the LLM; "google" (hosted) or
 # "ollama" (local) for embeddings. With both on ollama, note text never leaves
@@ -183,7 +215,7 @@ def import_ollama():
     """Imports langchain_ollama on demand -- it is only needed in ollama mode, so
     it is an optional dependency rather than a hard one."""
     try:
-        import langchain_ollama
+        import langchain_ollama  # pyright: ignore[reportMissingImports]  (optional extra)
     except ImportError as e:
         raise RuntimeError(
             "The 'ollama' provider needs the langchain-ollama package. "
@@ -241,7 +273,7 @@ class RotatingGoogleEmbeddings(Embeddings):
                 "or paste a key in the sidebar."
             )
         key = GOOGLE_API_KEYS[current_google_key_index]
-        return GoogleGenerativeAIEmbeddings(model=self.model_name, google_api_key=key)
+        return GoogleGenerativeAIEmbeddings(model=self.model_name, google_api_key=key)  # pyright: ignore[reportCallIssue]
 
     def embed_documents(self, texts: List[str]) -> List[List[float]]:
         return _embed_in_batches(
@@ -285,6 +317,7 @@ class RotatingGoogleEmbeddings(Embeddings):
                 delay = base_delay * (2 ** attempt)
                 log(f"  Embedding failed (attempt {attempt + 1}): {str(e)[:160]}. Retrying in {delay:.0f}s...")
                 time.sleep(delay)
+        raise AssertionError("unreachable: the last attempt returns or re-raises")
 
 
 class OllamaEmbeddingsAdapter(Embeddings):
@@ -323,7 +356,7 @@ class ProviderEmbeddings(Embeddings):
         self._ollama = OllamaEmbeddingsAdapter()
 
     @property
-    def active(self) -> Embeddings:
+    def active(self) -> "RotatingGoogleEmbeddings | OllamaEmbeddingsAdapter":
         return self._ollama if EMBEDDING_PROVIDER == "ollama" else self._google
 
     @property
